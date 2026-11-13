@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Type, Sequence
 import aiohttp
 from aiorpcx import JSONRPC
 
-from electrumx.lib.hash import hash_to_hex_str, hex_str_to_hash
+from electrumx.lib.hash import double_sha256, hash_to_hex_str, hex_str_to_hash
 from electrumx.lib.tx import DeserializerDecred
 from electrumx.lib.util import (class_logger, hex_to_bytes, json_deserialize,
                                 json_serialize, pack_varint,
@@ -350,6 +350,20 @@ class Daemon:
 
     async def broadcast_transaction(self, raw_tx):
         '''Broadcast a transaction to the network.'''
+        # Already-in-mempool makes pivxd hang rather than error: TryATMP
+        # (rpc/rawtransaction.cpp:816) leaves its promise unset in that case, so
+        # promise.get_future().wait() holds that RPC thread forever. -rpcthreads defaults
+        # to 4, so four duplicate broadcasts end all RPC service on the node.
+        # Cost: one extra RPC per broadcast, and a P2P arrival between probe and send
+        # still wedges a thread.
+        # hex_to_bytes cannot raise here: the only caller is blockchain.transaction.broadcast,
+        # which runs assert_hex_str first, and is_hex_str is bytes.fromhex plus a length check.
+        txid = hash_to_hex_str(double_sha256(hex_to_bytes(raw_tx)))
+        try:
+            await self.getrawtransaction(txid)
+            return txid
+        except DaemonError:
+            pass
         return await self._send_single('sendrawtransaction', (raw_tx, ))
 
     async def broadcast_package(self, raw_txs: Sequence[str]):
